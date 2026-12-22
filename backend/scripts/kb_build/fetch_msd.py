@@ -9,6 +9,8 @@
 用法（backend/ 目录，-X utf8 运行）：
     python -X utf8 scripts/kb_build/fetch_msd.py --target 360
     python -X utf8 scripts/kb_build/fetch_msd.py --target 360 --dry-run   # 只列计划
+    python -X utf8 scripts/kb_build/fetch_msd.py --restore               # 重建清单内缺失 PDF
+    python -X utf8 scripts/kb_build/fetch_msd.py --restore --target 1    # 小样本恢复验证
 """
 
 from __future__ import annotations
@@ -56,6 +58,13 @@ def entry_urls() -> list[str]:
     return out
 
 
+def extract_source_url(text: str) -> str | None:
+    """从 PDF 首页文本还原来源 URL，包括被 PDF 折行拆开的长链接。"""
+    compact = re.sub(r"\s+", "", text)
+    m = re.search(r"来源URL：(https?://.+?)获取日期：", compact)
+    return m.group(1).rstrip("，。") if m else None
+
+
 def existing_urls() -> set[str]:
     """现有 PDF 页眉的 来源 URL（去重基准）。"""
     from pypdf import PdfReader
@@ -65,9 +74,9 @@ def existing_urls() -> set[str]:
             text = PdfReader(str(p)).pages[0].extract_text() or ""
         except Exception:
             continue
-        m = re.search(r"来源 URL：\s*(https?://\S+?)(?:\s|$)", text.replace("\n", " "))
-        if m:
-            urls.add(m.group(1).rstrip("，。"))
+        url = extract_source_url(text)
+        if url:
+            urls.add(url)
     return urls
 
 
@@ -92,6 +101,18 @@ def round_robin(urls: list[str], target: int) -> list[str]:
         if not progressed:
             break
     return picked
+
+
+def restoration_plan(manifest: dict, data_dir: Path,
+                     target: int | None = None) -> list[tuple[str, str]]:
+    """列出清单曾成功、但本地 PDF 已缺失的条目，保持清单顺序。"""
+    missing = []
+    for slug, rec in manifest.items():
+        if rec.get("status") != "ok" or not rec.get("url") or not rec.get("file"):
+            continue
+        if not (data_dir / rec["file"]).is_file():
+            missing.append((slug, rec["url"]))
+    return missing if target is None else missing[:target]
 
 
 def fetch(client: httpx.Client, url: str) -> tuple[str, str] | None:
@@ -183,44 +204,63 @@ def make_pdf(title: str, url: str, content: str, out: Path, fetch_date: str) -> 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", type=int, default=360, help="新增文档数目标")
+    ap.add_argument("--target", type=int, default=None,
+                    help="新增文档数目标；恢复模式默认处理全部缺失条目")
+    ap.add_argument("--restore", action="store_true",
+                    help="按 manifest 的成功记录重建缺失 PDF，不抓取其他新词条")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-
-    urls = entry_urls()
-    done = existing_urls()
-    candidates = [u for u in dict.fromkeys(urls) if u not in done]
-    print(f"sitemap 词条 {len(urls)}，已收录 {len(done)}，候选 {len(candidates)}",
-          flush=True)
-    plan = round_robin(candidates, args.target + 40)   # 多取缓冲，补失败损耗
-    print(f"本轮计划抓取 {len(plan)}（目标新增 {args.target}）", flush=True)
-    if args.dry_run:
-        for u in plan[:20]:
-            print(" ", u)
-        return 0
+    if args.target is not None and args.target < 1:
+        ap.error("--target 必须大于 0")
 
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8")) \
         if MANIFEST.exists() else {}
+    if args.restore:
+        plan = restoration_plan(manifest, DATA, args.target)
+        target = len(plan)
+        print(f"manifest 成功记录中缺失 {len(restoration_plan(manifest, DATA))} 份，"
+              f"本轮计划恢复 {target}", flush=True)
+    else:
+        target = args.target or 360
+        urls = entry_urls()
+        done = existing_urls()
+        candidates = [u for u in dict.fromkeys(urls) if u not in done]
+        print(f"sitemap 词条 {len(urls)}，已收录 {len(done)}，候选 {len(candidates)}",
+              flush=True)
+        selected = round_robin(candidates, target + 40)   # 多取缓冲，补失败损耗
+        plan = [(u.rstrip("/").rsplit("/", 1)[-1], u) for u in selected]
+        print(f"本轮计划抓取 {len(plan)}（目标新增 {target}）", flush=True)
+    if args.dry_run:
+        for _, url in plan[:20]:
+            print(" ", url)
+        return 0
+
+    DATA.mkdir(parents=True, exist_ok=True)
     fetch_date = time.strftime("%Y-%m-%d")
     ok = fail = 0
     with httpx.Client(headers={"User-Agent": UA}, follow_redirects=True,
                       trust_env=False) as client:
-        for i, url in enumerate(plan, 1):
-            if ok >= args.target:
+        for i, (slug, url) in enumerate(plan, 1):
+            if ok >= target:
                 break
-            slug = url.rstrip("/").rsplit("/", 1)[-1]
-            if slug in manifest:
+            if slug in manifest and not args.restore:
                 continue
             try:
                 result = fetch(client, url)
             except Exception as exc:
-                manifest[slug] = {"url": url, "status": f"error:{type(exc).__name__}"}
+                if args.restore:
+                    manifest[slug]["restore_status"] = f"error:{type(exc).__name__}"
+                else:
+                    manifest[slug] = {"url": url, "status": f"error:{type(exc).__name__}"}
                 fail += 1
                 print(f"[{i}] FAIL {slug} {type(exc).__name__}", flush=True)
                 time.sleep(FETCH_INTERVAL)
                 continue
             if result is None:
-                manifest[slug] = {"url": url, "status": "skipped"}
+                if args.restore:
+                    manifest[slug]["restore_status"] = "skipped"
+                else:
+                    manifest[slug] = {"url": url, "status": "skipped"}
                 fail += 1
                 print(f"[{i}] skip {slug}", flush=True)
                 time.sleep(FETCH_INTERVAL)
@@ -228,16 +268,23 @@ def main() -> int:
             title, content = result
             out = DATA / f"{safe_name(title)}_默沙东诊疗手册.pdf"
             if out.exists():
-                manifest[slug] = {"url": url, "status": "duplicate_name",
-                                  "file": out.name}
+                if args.restore:
+                    manifest[slug].update(url=url, title=title, file=out.name,
+                                          status="ok", chars=len(content),
+                                          restore_status="duplicate_name")
+                else:
+                    manifest[slug] = {"url": url, "status": "duplicate_name",
+                                      "file": out.name}
                 print(f"[{i}] dup {title}", flush=True)
                 time.sleep(FETCH_INTERVAL)
                 continue
             make_pdf(title, url, content, out, fetch_date)
             manifest[slug] = {"url": url, "title": title, "file": out.name,
                               "status": "ok", "chars": len(content)}
+            if args.restore:
+                manifest[slug]["restore_status"] = "ok"
             ok += 1
-            print(f"[{i}] ok {ok}/{args.target} {title} ({len(content)}字)",
+            print(f"[{i}] ok {ok}/{target} {title} ({len(content)}字)",
                   flush=True)
             if i % 20 == 0:
                 MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False,

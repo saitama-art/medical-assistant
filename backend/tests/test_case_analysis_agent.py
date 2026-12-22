@@ -3,8 +3,9 @@
 隔离与 mock 约定：
 - 数据库：CaseTestBase 每条用例独立临时库（APP_DB_PATH），不碰开发库；
 - LLM：一律 mock——不涉及叙述语义的用例直接 mock
-  ``narrative.generate_narrative`` 返回固定合法结果；叙述校验用例（用例 4）
-  mock ``agent.get_llm`` 返回预置文本的假模型；
+  ``narrative.generate_narrative`` 返回固定合法结果，并 mock ``agent.get_llm``
+  避免初始化真实客户端；叙述校验用例（用例 4）让 ``agent.get_llm``
+  返回预置文本的假模型；
 - 知识委派：不需要验证知识路径的用例把
   ``config.MAX_KNOWLEDGE_QUESTIONS`` 置 0，保证零真实检索/LLM 调用；
 - 适配层故障注入：patch ``app.case_analysis_agent.adapter.*``（Agent 经
@@ -108,6 +109,7 @@ class TestRunClosure(CaseTestBase):
         with mock.patch(f"{_ADAPTER}.update_analysis_run",
                         return_value=(None, "storage_error")), \
              mock.patch(f"{_NARRATIVE}.generate_narrative", _ok_narrative), \
+             mock.patch(f"{_AGENT}.get_llm", return_value=object()), \
              mock.patch(f"{_CONFIG}.MAX_KNOWLEDGE_QUESTIONS", 0):
             result = run_case_analysis(self.owner, patient.patient_id)
         # 业务分析成功（候选关联已落库），但审计记录关闭失败 → 不得 COMPLETED
@@ -236,6 +238,7 @@ class TestPartialReadFailure(CaseTestBase):
         with mock.patch(f"{_ADAPTER}.get_patient_history",
                         return_value=(None, "storage_error")), \
              mock.patch(f"{_NARRATIVE}.generate_narrative", _ok_narrative), \
+             mock.patch(f"{_AGENT}.get_llm", return_value=object()), \
              mock.patch(f"{_CONFIG}.MAX_KNOWLEDGE_QUESTIONS", 0):
             result = run_case_analysis(self.owner, pid)
 
@@ -279,6 +282,7 @@ class TestFullFlow(CaseTestBase):
             self.make_obs(pid, value=7.0, sample_time=None),   # 未知采样时间
         ])
         with mock.patch(f"{_NARRATIVE}.generate_narrative", _ok_narrative), \
+             mock.patch(f"{_AGENT}.get_llm", return_value=object()), \
              mock.patch(f"{_CONFIG}.MAX_KNOWLEDGE_QUESTIONS", 0):
             result = run_case_analysis(self.owner, pid)
 
@@ -350,6 +354,7 @@ class TestRenderDirtyData(CaseTestBase):
         with mock.patch(f"{_ADAPTER}.compare_observations",
                         return_value=([dirty], "")), \
              mock.patch(f"{_NARRATIVE}.generate_narrative", _ok_narrative), \
+             mock.patch(f"{_AGENT}.get_llm", return_value=object()), \
              mock.patch(f"{_CONFIG}.MAX_KNOWLEDGE_QUESTIONS", 0):
             try:
                 result = run_case_analysis(self.owner, pid)

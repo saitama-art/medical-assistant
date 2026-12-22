@@ -34,9 +34,9 @@ medical-assistant/
 │   │   ├── medical_agent/   # 主 Agent：orchestrator / router / safety / session / subagents
 │   │   └── rag/             # RAG：chain / service / ingest / chapter_split
 │   ├── acceptance/          # 真实 LLM 验收 harness（python -m acceptance）
-│   ├── tests/               # 单元测试（417 个，FakeLLM/纯规则，无网络）
-│   ├── scripts/             # calibrate_threshold.py（Step 0b 校准脚本）
-│   ├── data/                # 知识库 PDF（79 份）
+│   ├── tests/               # 单元测试（FakeLLM/纯规则为主，无网络）
+│   ├── scripts/             # 校准与知识库抓取/恢复脚本
+│   ├── data/                # 知识库 PDF（本地生成/恢复，不入库）
 │   └── chroma_db/           # 向量索引（gitignore，见第 6 节）
 ├── frontend/                # React 前端（Create React App）
 ├── testing/                 # 测试数据集与共享 fixtures（见 testing/README.md）
@@ -193,11 +193,9 @@ docker compose exec backend python -c "import torch; print(torch.cuda.is_availab
 
 ## 6. 知识库索引
 
-- 代码使用的索引目录：`backend/chroma_db/`（gitignore，不入库）。
-- **仓库交付时索引已存在且与当前代码匹配**（2026-10-20 按章节切分重建，
-  1041 chunks）；正常使用**不需要**重建。
-- 仅当 `data/` 下的 PDF 有增删、或切分逻辑（`app/rag/chapter_split.py`）变更时，
-  才在明确的重建窗口执行（会删除并重建整个索引）：
+- 代码使用的索引目录：`backend/chroma_db/`（gitignore，不随源码交付）。
+- 首次使用、PDF 有增删、或切分逻辑（`app/rag/chapter_split.py`）变更时，需要在明确的
+  重建窗口执行以下命令（会删除并重建整个索引）。实际文档数和 chunk 数以当次输出为准：
 
 > ⚠️ **重建前必须停止正在运行、占用索引的服务**（uvicorn 等）。Windows 下
 > chroma.sqlite3 被占用时重建会部分失败并留下空库（2026-10-20 实测踩过）。
@@ -207,6 +205,20 @@ conda activate ai_agent
 cd backend
 python -m app.rag.ingest
 ```
+
+如果 `kb_src/` 中的原始网页文本仍在，先在项目根目录运行
+`python -X utf8 tools/kb_build/convert.py`，将成功记录重新转换为 PDF。
+
+如果 `backend/data/` 的默沙东 PDF 丢失，但 `backend/scripts/kb_build/manifest.json`
+仍在，再按成功清单重建缺失文件；`--target 1` 可用于小样本验证：
+
+```powershell
+cd backend
+python -X utf8 scripts/kb_build/fetch_msd.py --restore --target 1
+python -X utf8 scripts/kb_build/fetch_msd.py --restore
+```
+
+恢复只生成 PDF，不会自动重建索引。批量任务中断后可重复执行，清单中且本地已存在的 PDF 会跳过。
 
 ## 6b. 健康计算工具（2026-10-21 新增）
 
@@ -229,7 +241,7 @@ python -m app.rag.ingest
    【参考来源】与免责声明的完整回答。
 3. 输入「胸口压榨样疼痛，大汗淋漓，持续不缓解」→ 应返回立即拨打 120 的
    紧急提示（emergency_handled）。
-4. 单测：`cd backend; python -m unittest discover -s tests -p "test_*.py"`（417 个）。
+4. 单测：`cd backend; python -m unittest discover -s tests -p "test_*.py"`（数量以当次输出为准）。
 5. 真实 LLM 验收（需 API Key，约数分钟）：`cd backend; python -m acceptance`
    （结果写入 `backend/acceptance_results/`，不影响索引）。
 6. 测试数据导航：固定数据集和共享 fixtures 见 [`testing/README.md`](testing/README.md)；

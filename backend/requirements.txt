@@ -13,3 +13,9 @@ openai
 httpx
 python-multipart
 python-dotenv
+# 知识库抓取、恢复与 PDF 转换工具
+requests
+beautifulsoup4
+reportlab
+fpdf2
+fonttools
